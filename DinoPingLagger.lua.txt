@@ -1,0 +1,1311 @@
+-- ✦ DINO PING LAGGER
+-- Custom UI | LOW/MED/HIGH presets | Auto Brainrot | Delta compatible
+
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local HttpService      = game:GetService("HttpService")
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+
+local plr              = Players.LocalPlayer
+local plrGui           = plr:WaitForChild("PlayerGui")
+
+-- ══════════════════════════════════════════════════════════════════════
+-- CONFIG & SAVE
+-- ══════════════════════════════════════════════════════════════════════
+local CONFIG_FILE = "DinoPingLagger_Config.json"
+
+local DEFAULT_CFG = {
+    power         = 100000,
+    interval      = 0.125,
+    keybindKb     = "F",
+    keybindGp     = "ButtonR2",
+    autoBrainrot  = true,   -- new
+}
+
+local cfg = {
+    power         = DEFAULT_CFG.power,
+    interval      = DEFAULT_CFG.interval,
+    keybindKb     = DEFAULT_CFG.keybindKb,
+    keybindGp     = DEFAULT_CFG.keybindGp,
+    autoBrainrot  = DEFAULT_CFG.autoBrainrot,
+}
+
+local function resolveKb(name)
+    if not name or name == "" or name == "None" then return nil end
+    local ok, val = pcall(function() return Enum.KeyCode[name] end)
+    return (ok and val) or nil
+end
+
+local function saveConfig()
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(cfg) end)
+    if ok and encoded and writefile then
+        pcall(writefile, CONFIG_FILE, encoded)
+    end
+end
+
+local function loadConfig()
+    if not (isfile and readfile and isfile(CONFIG_FILE)) then return end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+    if not ok or type(data) ~= "table" then return end
+
+    cfg.power         = tonumber(data.power) or DEFAULT_CFG.power
+    cfg.interval      = tonumber(data.interval) or DEFAULT_CFG.interval
+    cfg.keybindKb     = type(data.keybindKb) == "string" and data.keybindKb or DEFAULT_CFG.keybindKb
+    cfg.keybindGp     = type(data.keybindGp) == "string" and data.keybindGp or DEFAULT_CFG.keybindGp
+    cfg.autoBrainrot  = type(data.autoBrainrot) == "boolean" and data.autoBrainrot or DEFAULT_CFG.autoBrainrot
+end
+
+loadConfig()
+
+local active           = false
+local listeningFor     = nil
+local remote           = nil
+local brainrotMode     = false
+local lastBrainrotState = false
+local manualOverride   = false -- true when user manually turned it off while holding brainrot
+
+-- ══════════════════════════════════════════════════════════════════════
+-- COLOURS
+-- ══════════════════════════════════════════════════════════════════════
+local C = {
+    bg      = Color3.fromRGB(18,  8,   2),
+    panel   = Color3.fromRGB(28, 12,   4),
+    card    = Color3.fromRGB(38, 18,   6),
+    purple1 = Color3.fromRGB(255, 120, 20),  -- main orange
+    purple2 = Color3.fromRGB(255, 160, 50),  -- mid orange
+    purple3 = Color3.fromRGB(255, 200, 110), -- pale orange
+    cyan    = Color3.fromRGB(255, 190, 90),  -- pale orange accent
+    glow    = Color3.fromRGB(200, 80,  10),
+    white   = Color3.fromRGB(255, 245, 230),
+    dim     = Color3.fromRGB(180, 130, 80),
+    green   = Color3.fromRGB(80, 255, 140),
+    yellow  = Color3.fromRGB(255, 220, 60),
+    red     = Color3.fromRGB(255, 80,  70),
+    waiting = Color3.fromRGB(255, 200, 60),
+    inputBg = Color3.fromRGB(30,  12,  4),
+    accent  = Color3.fromRGB(255, 140, 40),
+}
+
+local T = {
+    bg      = 0.18,
+    panel   = 0.14,
+    card    = 0.12,
+    header  = 0.06,
+    inputBg = 0.1,
+}
+
+-- ══════════════════════════════════════════════════════════════════════
+-- DESTROY OLD GUI
+-- ══════════════════════════════════════════════════════════════════════
+for _, kid in pairs(plrGui:GetChildren()) do
+    if kid.Name == "DinoPingLaggerGui" or kid.Name == "GalaxyLagPremiumGui" or kid.Name == "GalaxyPingLaggerGui" then kid:Destroy() end
+end
+
+local screen = Instance.new("ScreenGui")
+screen.Name         = "DinoPingLaggerGui"
+screen.ResetOnSpawn = false
+screen.DisplayOrder = 15
+screen.Parent       = plrGui
+
+-- ══════════════════════════════════════════════════════════════════════
+-- HELPERS
+-- ══════════════════════════════════════════════════════════════════════
+local function applyGradient(parent, c1, c2, rotation)
+    local g = Instance.new("UIGradient", parent)
+    g.Color    = ColorSequence.new({ ColorSequenceKeypoint.new(0,c1), ColorSequenceKeypoint.new(1,c2) })
+    g.Rotation = rotation or 135
+    return g
+end
+
+local function tw(obj, props, t, style, dir)
+    TweenService:Create(obj,
+        TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out),
+        props):Play()
+end
+
+-- juicy press: shrink hard then elastic bounce back (works with scale+offset sizes)
+local function juicyPress(btn, shrinkScale, onDone)
+    shrinkScale = shrinkScale or 0.82
+    local origSize = btn.Size
+    local origPos  = btn.Position
+
+    local sx, so = origSize.X.Scale, origSize.X.Offset
+    local sy, to = origSize.Y.Scale, origSize.Y.Offset
+    local px, po = origPos.X.Scale, origPos.X.Offset
+    local py, qo = origPos.Y.Scale, origPos.Y.Offset
+
+    -- shrink mainly on offset; for scale-heavy buttons shrink offset extra
+    local sw = math.floor(so * shrinkScale)
+    local sh = math.floor(to * shrinkScale)
+    if so == 0 then sw = -math.floor(math.abs(so) + 12) end
+    if math.abs(so) < 5 and sx > 0 then
+        -- full-width style button
+        sw = so - 16
+        sh = math.max(math.floor(to * shrinkScale), to - 8)
+    end
+    local dx = math.floor((so - sw) / 2)
+    local dy = math.floor((to - sh) / 2)
+
+    tw(btn, {
+        Size = UDim2.new(sx, sw, sy, sh),
+        Position = UDim2.new(px, po + dx, py, qo + dy)
+    }, 0.08, Enum.EasingStyle.Back, Enum.EasingDirection.In)
+
+    task.delay(0.09, function()
+        tw(btn, {
+            Size = UDim2.new(sx, so + 6, sy, to + 4),
+            Position = UDim2.new(px, po - 3, py, qo - 2)
+        }, 0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+        task.delay(0.14, function()
+            tw(btn, {Size = origSize, Position = origPos}, 0.1, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+            if onDone then onDone() end
+        end)
+    end)
+end
+
+local function makeDraggable(frame)
+    local dragging, dragStart, startPos
+    frame.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging  = true
+            dragStart = i.Position
+            startPos  = frame.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    frame.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+                      or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local function isGamepad(kc)
+    local n = kc.Name
+    return n:sub(1,6)=="Button" or n:sub(1,10)=="Thumbstick"
+        or n:sub(1,4)=="DPad" or n=="ButtonSelect" or n=="ButtonStart"
+end
+
+local BLACKLISTED = {
+    [Enum.KeyCode.Escape]      = true,
+    [Enum.KeyCode.LeftControl] = true,
+    [Enum.KeyCode.Unknown]     = true,
+}
+
+-- ══════════════════════════════════════════════════════════════════════
+-- MAIN WINDOW  (redesigned • unique layout)
+-- ══════════════════════════════════════════════════════════════════════
+local MAIN_W, MAIN_H = 248, 148
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name             = "MainFrame"
+mainFrame.Size             = UDim2.new(0, MAIN_W, 0, MAIN_H)
+mainFrame.Position         = UDim2.new(0.5, -MAIN_W/2, 0.5, -MAIN_H/2)
+mainFrame.BackgroundColor3 = C.bg
+mainFrame.BackgroundTransparency = T.bg
+mainFrame.BorderSizePixel  = 0
+mainFrame.Active           = true
+mainFrame.ClipsDescendants = false
+mainFrame.Parent           = screen
+Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 20)
+applyGradient(mainFrame, C.bg, Color3.fromRGB(48, 18, 4), 155)
+
+local mainStroke = Instance.new("UIStroke", mainFrame)
+mainStroke.Color        = C.purple2
+mainStroke.Thickness    = 2
+mainStroke.Transparency = 0.25
+
+-- outer soft glow
+local mainGlow = Instance.new("UIStroke", mainFrame)
+mainGlow.Color        = C.purple1
+mainGlow.Thickness    = 4
+mainGlow.Transparency = 0.75
+
+makeDraggable(mainFrame)
+
+-- ── Header bar ──────────────────────────────────────────────
+local header = Instance.new("Frame", mainFrame)
+header.Size             = UDim2.new(1, 0, 0, 36)
+header.BackgroundColor3 = C.purple1
+header.BackgroundTransparency = T.header
+header.BorderSizePixel  = 0
+header.ZIndex           = 2
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 16)
+applyGradient(header, C.purple1, C.accent, 120)
+
+local headerFill = Instance.new("Frame", mainFrame)
+headerFill.Size             = UDim2.new(1, 0, 0, 10)
+headerFill.Position         = UDim2.new(0, 0, 0, 26)
+headerFill.BackgroundColor3 = C.purple1
+headerFill.BackgroundTransparency = T.header
+headerFill.BorderSizePixel  = 0
+headerFill.ZIndex           = 2
+applyGradient(headerFill, C.purple1, C.accent, 120)
+
+local titleLbl = Instance.new("TextLabel", header)
+titleLbl.Size               = UDim2.new(1, -90, 1, 0)
+titleLbl.Position           = UDim2.new(0, 12, 0, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text               = "✦ DINO LAG"
+titleLbl.TextColor3         = C.white
+titleLbl.Font               = Enum.Font.GothamBlack
+titleLbl.TextSize           = 13
+titleLbl.TextXAlignment     = Enum.TextXAlignment.Left
+titleLbl.ZIndex             = 3
+
+-- Status pill
+local statusPill = Instance.new("Frame", header)
+statusPill.Size             = UDim2.new(0, 42, 0, 18)
+statusPill.Position         = UDim2.new(1, -92, 0.5, -9)
+statusPill.BackgroundColor3 = Color3.fromRGB(40, 16, 4)
+statusPill.BackgroundTransparency = 0.1
+statusPill.BorderSizePixel  = 0
+statusPill.ZIndex           = 3
+Instance.new("UICorner", statusPill).CornerRadius = UDim.new(1, 0)
+local statusStroke = Instance.new("UIStroke", statusPill)
+statusStroke.Color = C.red
+statusStroke.Thickness = 1
+statusStroke.Transparency = 0.4
+
+local statusLbl = Instance.new("TextLabel", statusPill)
+statusLbl.Size              = UDim2.new(1, 0, 1, 0)
+statusLbl.BackgroundTransparency = 1
+statusLbl.Text              = "OFF"
+statusLbl.TextColor3        = C.red
+statusLbl.Font              = Enum.Font.GothamBlack
+statusLbl.TextSize          = 9
+statusLbl.ZIndex            = 4
+
+-- Settings gear
+local settingsEmojiBtn = Instance.new("TextButton", header)
+settingsEmojiBtn.Size             = UDim2.new(0, 26, 0, 26)
+settingsEmojiBtn.Position         = UDim2.new(1, -32, 0.5, -13)
+settingsEmojiBtn.BackgroundColor3 = Color3.fromRGB(40, 16, 4)
+settingsEmojiBtn.BackgroundTransparency = 0.1
+settingsEmojiBtn.BorderSizePixel  = 0
+settingsEmojiBtn.AutoButtonColor  = false
+settingsEmojiBtn.Text             = "⚙"
+settingsEmojiBtn.TextColor3       = C.cyan
+settingsEmojiBtn.Font             = Enum.Font.GothamBlack
+settingsEmojiBtn.TextSize         = 15
+settingsEmojiBtn.ZIndex           = 23
+Instance.new("UICorner", settingsEmojiBtn).CornerRadius = UDim.new(0, 8)
+local gearStroke = Instance.new("UIStroke", settingsEmojiBtn)
+gearStroke.Color = C.cyan
+gearStroke.Thickness = 1
+gearStroke.Transparency = 0.5
+
+settingsEmojiBtn.MouseEnter:Connect(function()
+    tw(settingsEmojiBtn, {BackgroundColor3 = C.purple1}, 0.1)
+    tw(gearStroke, {Transparency = 0}, 0.1)
+end)
+settingsEmojiBtn.MouseLeave:Connect(function()
+    tw(settingsEmojiBtn, {BackgroundColor3 = Color3.fromRGB(40, 16, 4)}, 0.1)
+    tw(gearStroke, {Transparency = 0.5}, 0.1)
+end)
+
+-- ── PRESET BAR (top row, pill shaped) ───────────────────────
+local PRESETS = {
+    LOW  = 60000,
+    MED  = 75000,
+    HIGH = 100000,
+}
+
+-- Recommended walk speed shown above head
+local SPEED_PRESETS = {
+    LOW  = 30,
+    MED  = 34,
+    HIGH = 40,
+}
+
+local currentPreset = "HIGH"
+local presetBtns = {}
+local speedBillboard = nil
+local speedLabel = nil
+
+local function destroySpeedBillboard()
+    if speedBillboard then
+        pcall(function() speedBillboard:Destroy() end)
+        speedBillboard = nil
+        speedLabel = nil
+    end
+end
+
+local function updateSpeedBillboard(speed)
+    destroySpeedBillboard()
+    if not speed then return end
+
+    local char = plr.Character
+    if not char then return end
+    local head = char:FindFirstChild("Head")
+    if not head then return end
+
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "DinoLagSpeedTag"
+    bb.Adornee = head
+    bb.Size = UDim2.new(0, 180, 0, 40)
+    bb.StudsOffset = Vector3.new(0, 2.6, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 80
+    bb.Parent = head
+
+    local bg = Instance.new("Frame", bb)
+    bg.Size = UDim2.new(1, 0, 1, 0)
+    bg.BackgroundColor3 = Color3.fromRGB(36, 14, 4)
+    bg.BackgroundTransparency = 0.25
+    bg.BorderSizePixel = 0
+    Instance.new("UICorner", bg).CornerRadius = UDim.new(1, 0)
+    local st = Instance.new("UIStroke", bg)
+    st.Color = C.cyan
+    st.Thickness = 1.4
+    st.Transparency = 0.25
+
+    local lbl = Instance.new("TextLabel", bg)
+    lbl.Size = UDim2.new(1, -8, 1, 0)
+    lbl.Position = UDim2.new(0, 4, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = "⚡ Rec. Speed  " .. tostring(speed)
+    lbl.TextColor3 = C.cyan
+    lbl.Font = Enum.Font.GothamBlack
+    lbl.TextSize = 14
+    lbl.ZIndex = 2
+
+    speedBillboard = bb
+    speedLabel = lbl
+end
+
+-- container for presets
+local presetBar = Instance.new("Frame", mainFrame)
+presetBar.Size             = UDim2.new(1, -20, 0, 36)
+presetBar.Position         = UDim2.new(0, 10, 0, 44)
+presetBar.BackgroundColor3 = Color3.fromRGB(32, 14, 4)
+presetBar.BackgroundTransparency = 0.25
+presetBar.BorderSizePixel  = 0
+presetBar.ZIndex           = 3
+Instance.new("UICorner", presetBar).CornerRadius = UDim.new(1, 0)
+local barStroke = Instance.new("UIStroke", presetBar)
+barStroke.Color = C.glow
+barStroke.Thickness = 1
+barStroke.Transparency = 0.55
+
+local function updatePresetVisuals()
+    for name, btn in pairs(presetBtns) do
+        if currentPreset and name == currentPreset then
+            btn.TextColor3 = Color3.fromRGB(10, 20, 12)
+            tw(btn, {BackgroundColor3 = C.green, BackgroundTransparency = 0.05}, 0.14)
+            if btn:FindFirstChild("UIStroke") then
+                tw(btn.UIStroke, {Color = C.green, Transparency = 0.1}, 0.14)
+            end
+        else
+            btn.TextColor3 = C.dim
+            tw(btn, {BackgroundColor3 = Color3.fromRGB(42, 18, 6), BackgroundTransparency = 0.35}, 0.14)
+            if btn:FindFirstChild("UIStroke") then
+                tw(btn.UIStroke, {Color = C.glow, Transparency = 0.65}, 0.14)
+            end
+        end
+    end
+end
+
+local function setPreset(name)
+    if not PRESETS[name] then return end
+    currentPreset = name
+    cfg.power = PRESETS[name]
+    if powerBox then
+        powerBox.Text = tostring(cfg.power)
+    end
+    updatePresetVisuals()
+    updateSpeedBillboard(SPEED_PRESETS[name])
+    saveConfig()
+end
+
+local function makePresetBtn(name, index)
+    local btnW = 72
+    local gap = 6
+    local totalW = btnW * 3 + gap * 2
+    local startX = (228 - totalW) / 2
+    local xPos = startX + (index - 1) * (btnW + gap)
+
+    local btn = Instance.new("TextButton", presetBar)
+    btn.Size             = UDim2.new(0, btnW, 0, 28)
+    btn.Position         = UDim2.new(0, xPos, 0.5, -14)
+    btn.BackgroundColor3 = Color3.fromRGB(42, 18, 6)
+    btn.BackgroundTransparency = 0.35
+    btn.BorderSizePixel  = 0
+    btn.AutoButtonColor  = false
+    btn.Text             = name
+    btn.TextColor3       = C.dim
+    btn.Font             = Enum.Font.GothamBlack
+    btn.TextSize         = 11
+    btn.ZIndex           = 5
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0) -- full pill
+    local stroke = Instance.new("UIStroke", btn)
+    stroke.Name = "UIStroke"
+    stroke.Color = C.glow
+    stroke.Thickness = 1.2
+    stroke.Transparency = 0.65
+
+    btn.MouseButton1Click:Connect(function()
+        juicyPress(btn, 0.78)
+        setPreset(name)
+    end)
+
+    btn.MouseEnter:Connect(function()
+        if currentPreset ~= name then
+            tw(btn, {BackgroundTransparency = 0.15}, 0.1)
+            tw(stroke, {Transparency = 0.3}, 0.1)
+        end
+    end)
+    btn.MouseLeave:Connect(function()
+        if currentPreset ~= name then
+            tw(btn, {BackgroundTransparency = 0.35}, 0.1)
+            tw(stroke, {Transparency = 0.65}, 0.1)
+        end
+    end)
+
+    presetBtns[name] = btn
+    return btn
+end
+
+makePresetBtn("LOW",  1)
+makePresetBtn("MED",  2)
+makePresetBtn("HIGH", 3)
+
+do
+    local matched = false
+    for name, val in pairs(PRESETS) do
+        if math.abs(cfg.power - val) < 1 then
+            currentPreset = name
+            matched = true
+            break
+        end
+    end
+    if not matched then currentPreset = "HIGH" end
+    updatePresetVisuals()
+    task.defer(function()
+        updateSpeedBillboard(SPEED_PRESETS[currentPreset])
+    end)
+end
+
+-- re-attach speed tag on respawn
+plr.CharacterAdded:Connect(function()
+    task.wait(0.4)
+    if currentPreset and SPEED_PRESETS[currentPreset] then
+        updateSpeedBillboard(SPEED_PRESETS[currentPreset])
+    end
+end)
+
+-- ── Activate button (big pill under presets) ────────────────
+local activateBtn = Instance.new("TextButton", mainFrame)
+activateBtn.Size             = UDim2.new(1, -20, 0, 38)
+activateBtn.Position         = UDim2.new(0, 10, 0, 90)
+activateBtn.BackgroundColor3 = C.card
+activateBtn.BackgroundTransparency = T.card
+activateBtn.BorderSizePixel  = 0
+activateBtn.AutoButtonColor  = false
+activateBtn.Text             = ""
+activateBtn.ZIndex           = 3
+Instance.new("UICorner", activateBtn).CornerRadius = UDim.new(1, 0) -- full pill shape
+local activateGrad = applyGradient(activateBtn, C.purple1, C.accent, 125)
+
+local activateStroke = Instance.new("UIStroke", activateBtn)
+activateStroke.Color        = C.purple3
+activateStroke.Thickness    = 1.6
+activateStroke.Transparency = 0.3
+
+local activateLbl = Instance.new("TextLabel", activateBtn)
+activateLbl.Size            = UDim2.new(1, 0, 1, 0)
+activateLbl.BackgroundTransparency = 1
+activateLbl.Text            = "▶  ACTIVATE"
+activateLbl.TextColor3      = C.white
+activateLbl.Font            = Enum.Font.GothamBlack
+activateLbl.TextSize        = 14
+activateLbl.ZIndex          = 5
+
+-- bottom accent line
+local accentLine = Instance.new("Frame", mainFrame)
+accentLine.Size             = UDim2.new(0.55, 0, 0, 2)
+accentLine.Position         = UDim2.new(0.225, 0, 1, -10)
+accentLine.BackgroundColor3 = C.cyan
+accentLine.BackgroundTransparency = 0.55
+accentLine.BorderSizePixel  = 0
+accentLine.ZIndex           = 3
+Instance.new("UICorner", accentLine).CornerRadius = UDim.new(1, 0)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- SETTINGS PANEL  (fully restyled)
+-- ══════════════════════════════════════════════════════════════════════
+local SET_W, SET_H = 260, 420
+
+local settingsFrame = Instance.new("Frame")
+settingsFrame.Name             = "SettingsPanel"
+settingsFrame.Size             = UDim2.new(0, SET_W, 0, SET_H)
+settingsFrame.Position         = UDim2.new(0.5, -SET_W/2, 0.5, 90)
+settingsFrame.BackgroundColor3 = C.panel
+settingsFrame.BackgroundTransparency = T.panel
+settingsFrame.BorderSizePixel  = 0
+settingsFrame.Active           = true
+settingsFrame.ClipsDescendants = true
+settingsFrame.Visible          = false
+settingsFrame.ZIndex           = 20
+settingsFrame.Parent           = screen
+Instance.new("UICorner", settingsFrame).CornerRadius = UDim.new(0, 10)
+applyGradient(settingsFrame, C.panel, Color3.fromRGB(42, 16, 4), 150)
+
+local setStroke = Instance.new("UIStroke", settingsFrame)
+setStroke.Color        = C.cyan
+setStroke.Thickness    = 1.8
+setStroke.Transparency = 0.35
+
+local setGlow = Instance.new("UIStroke", settingsFrame)
+setGlow.Color        = C.purple1
+setGlow.Thickness    = 5
+setGlow.Transparency = 0.8
+
+makeDraggable(settingsFrame)
+
+-- Settings header
+local setHeader = Instance.new("Frame", settingsFrame)
+setHeader.Size             = UDim2.new(1, 0, 0, 38)
+setHeader.BackgroundColor3 = C.glow
+setHeader.BackgroundTransparency = T.header
+setHeader.BorderSizePixel  = 0
+setHeader.ZIndex           = 21
+Instance.new("UICorner", setHeader).CornerRadius = UDim.new(0, 16)
+applyGradient(setHeader, C.purple1, C.accent, 115)
+
+local setHeaderFill = Instance.new("Frame", settingsFrame)
+setHeaderFill.Size             = UDim2.new(1, 0, 0, 12)
+setHeaderFill.Position         = UDim2.new(0, 0, 0, 26)
+setHeaderFill.BackgroundColor3 = C.glow
+setHeaderFill.BackgroundTransparency = T.header
+setHeaderFill.BorderSizePixel  = 0
+setHeaderFill.ZIndex           = 21
+applyGradient(setHeaderFill, C.purple1, C.accent, 115)
+
+local setTitle = Instance.new("TextLabel", setHeader)
+setTitle.Size               = UDim2.new(1, -80, 1, 0)
+setTitle.Position           = UDim2.new(0, 14, 0, 0)
+setTitle.BackgroundTransparency = 1
+setTitle.Text               = "✦ DINO CONFIG"
+setTitle.TextColor3         = C.white
+setTitle.Font               = Enum.Font.GothamBlack
+setTitle.TextSize           = 13
+setTitle.TextXAlignment     = Enum.TextXAlignment.Left
+setTitle.ZIndex             = 22
+
+local setCloseBtn = Instance.new("TextButton", setHeader)
+setCloseBtn.Size             = UDim2.new(0, 26, 0, 26)
+setCloseBtn.Position         = UDim2.new(1, -32, 0.5, -13)
+setCloseBtn.BackgroundColor3 = Color3.fromRGB(60, 18, 8)
+setCloseBtn.BackgroundTransparency = 0.15
+setCloseBtn.BorderSizePixel  = 0
+setCloseBtn.AutoButtonColor  = false
+setCloseBtn.Text             = "X"
+setCloseBtn.TextColor3       = C.white
+setCloseBtn.BorderSizePixel  = 0
+setCloseBtn.AutoButtonColor  = false
+setCloseBtn.Text             = "✕"
+setCloseBtn.TextColor3       = C.white
+setCloseBtn.Font             = Enum.Font.GothamBlack
+setCloseBtn.TextSize         = 13
+setCloseBtn.ZIndex           = 23
+Instance.new("UICorner", setCloseBtn).CornerRadius = UDim.new(0, 8)
+setCloseBtn.MouseEnter:Connect(function() tw(setCloseBtn, {BackgroundColor3 = C.red}, 0.1) end)
+setCloseBtn.MouseLeave:Connect(function() tw(setCloseBtn, {BackgroundColor3 = Color3.fromRGB(60, 18, 8)}, 0.1) end)
+
+-- ── Value input row builder (pill style) ────────────────────
+local function mkInputRow(yPos, labelText, getValue, onConfirm)
+    local row = Instance.new("Frame", settingsFrame)
+    row.Size             = UDim2.new(1, -24, 0, 40)
+    row.Position         = UDim2.new(0, 12, 0, yPos)
+    row.BackgroundColor3 = Color3.fromRGB(36, 16, 6)
+    row.BackgroundTransparency = 0.2
+    row.BorderSizePixel  = 0
+    row.ZIndex           = 21
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 12)
+    local rs = Instance.new("UIStroke", row)
+    rs.Color = C.glow
+    rs.Thickness = 1.15
+    rs.Transparency = 0.55
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size               = UDim2.new(0.48, 0, 1, 0)
+    lbl.Position           = UDim2.new(0, 16, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text               = labelText
+    lbl.TextColor3         = C.white
+    lbl.Font               = Enum.Font.GothamBold
+    lbl.TextSize           = 12
+    lbl.TextXAlignment     = Enum.TextXAlignment.Left
+    lbl.ZIndex             = 22
+
+    local box = Instance.new("TextBox", row)
+    box.Size               = UDim2.new(0, 78, 0, 28)
+    box.Position           = UDim2.new(1, -90, 0.5, -14)
+    box.BackgroundColor3   = C.inputBg
+    box.BackgroundTransparency = 0.1
+    box.BorderSizePixel    = 0
+    box.Text               = tostring(getValue())
+    box.TextColor3         = C.cyan
+    box.Font               = Enum.Font.GothamBlack
+    box.TextSize           = 13
+    box.ClearTextOnFocus   = false
+    box.ZIndex             = 23
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+
+    local bs = Instance.new("UIStroke", box)
+    bs.Color = C.cyan
+    bs.Thickness = 1.1
+    bs.Transparency = 0.55
+
+    box.Focused:Connect(function() tw(bs, {Color = C.cyan, Transparency = 0}, 0.12) end)
+    box.FocusLost:Connect(function()
+        tw(bs, {Color = C.cyan, Transparency = 0.55}, 0.12)
+        local n = tonumber(box.Text)
+        if n then
+            onConfirm(n)
+            box.Text = tostring(getValue())
+            saveConfig()
+        else
+            box.Text = tostring(getValue())
+        end
+    end)
+
+    return box
+end
+
+-- ── Keybind row builder ──────────────────────────────────────
+local kbBindBtn, gpBindBtn
+
+local function updateKbLabels()
+    if kbBindBtn then
+        if listeningFor == "kb" then
+            kbBindBtn.Text      = "Press a key..."
+            kbBindBtn.TextColor3 = C.waiting
+        else
+            kbBindBtn.Text      = cfg.keybindKb ~= "" and cfg.keybindKb or "None"
+            kbBindBtn.TextColor3 = C.cyan
+        end
+    end
+    if gpBindBtn then
+        if listeningFor == "gp" then
+            gpBindBtn.Text      = "Press a button..."
+            gpBindBtn.TextColor3 = C.waiting
+        else
+            gpBindBtn.Text      = cfg.keybindGp ~= "" and cfg.keybindGp or "None"
+            gpBindBtn.TextColor3 = C.cyan
+        end
+    end
+end
+
+local function mkKeybindRow(yPos, labelText, which)
+    local row = Instance.new("Frame", settingsFrame)
+    row.Size             = UDim2.new(1, -24, 0, 40)
+    row.Position         = UDim2.new(0, 12, 0, yPos)
+    row.BackgroundColor3 = Color3.fromRGB(36, 16, 6)
+    row.BackgroundTransparency = 0.2
+    row.BorderSizePixel  = 0
+    row.ZIndex           = 21
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 12)
+    local rs = Instance.new("UIStroke", row)
+    rs.Color = C.glow
+    rs.Thickness = 1.15
+    rs.Transparency = 0.55
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size               = UDim2.new(0.38, 0, 1, 0)
+    lbl.Position           = UDim2.new(0, 16, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text               = labelText
+    lbl.TextColor3         = C.white
+    lbl.Font               = Enum.Font.GothamBold
+    lbl.TextSize           = 12
+    lbl.TextXAlignment     = Enum.TextXAlignment.Left
+    lbl.ZIndex             = 22
+
+    local bindBtn = Instance.new("TextButton", row)
+    bindBtn.Size             = UDim2.new(0, 82, 0, 28)
+    bindBtn.Position         = UDim2.new(1, -102, 0.5, -14)
+    bindBtn.BackgroundColor3 = C.inputBg
+    bindBtn.BackgroundTransparency = 0.1
+    bindBtn.BorderSizePixel  = 0
+    bindBtn.AutoButtonColor  = false
+    bindBtn.Font             = Enum.Font.GothamBold
+    bindBtn.TextSize         = 10
+    bindBtn.TextColor3       = C.cyan
+    bindBtn.ZIndex           = 23
+    bindBtn.Text             = which == "kb" and cfg.keybindKb or cfg.keybindGp
+    Instance.new("UICorner", bindBtn).CornerRadius = UDim.new(0, 8)
+
+    local bStr = Instance.new("UIStroke", bindBtn)
+    bStr.Color = C.cyan
+    bStr.Thickness = 1.1
+    bStr.Transparency = 0.5
+    bindBtn.MouseEnter:Connect(function() tw(bStr, {Transparency = 0}, 0.1) end)
+    bindBtn.MouseLeave:Connect(function() tw(bStr, {Transparency = 0.5}, 0.1) end)
+
+    bindBtn.MouseButton1Click:Connect(function()
+        juicyPress(bindBtn, 0.8)
+        listeningFor = (listeningFor == which) and nil or which
+        updateKbLabels()
+    end)
+
+    local clearBtn = Instance.new("TextButton", row)
+    clearBtn.Size             = UDim2.new(0, 28, 0, 28)
+    clearBtn.Position         = UDim2.new(1, -32, 0.5, -14)
+    clearBtn.BackgroundColor3 = Color3.fromRGB(70, 18, 10)
+    clearBtn.BackgroundTransparency = 0.15
+    clearBtn.BorderSizePixel  = 0
+    clearBtn.AutoButtonColor  = false
+    clearBtn.Text             = "✕"
+    clearBtn.TextColor3       = C.red
+    clearBtn.Font             = Enum.Font.GothamBlack
+    clearBtn.TextSize         = 12
+    clearBtn.ZIndex           = 23
+    Instance.new("UICorner", clearBtn).CornerRadius = UDim.new(0, 8)
+    local cStr = Instance.new("UIStroke", clearBtn)
+    cStr.Color = C.red
+    cStr.Thickness = 1
+    cStr.Transparency = 0.4
+    clearBtn.MouseEnter:Connect(function() tw(cStr, {Transparency = 0}, 0.1) end)
+    clearBtn.MouseLeave:Connect(function() tw(cStr, {Transparency = 0.4}, 0.1) end)
+
+    clearBtn.MouseButton1Click:Connect(function()
+        if listeningFor == which then listeningFor = nil end
+        if which == "kb" then cfg.keybindKb = "None" else cfg.keybindGp = "None" end
+        updateKbLabels()
+        saveConfig()
+    end)
+
+    if which == "kb" then kbBindBtn = bindBtn end
+    if which == "gp" then gpBindBtn = bindBtn end
+
+    return bindBtn
+end
+
+-- ── Auto Brainrot toggle row ────────────────────────────────
+local autoBrainrotBtn -- will be referenced later
+
+local function createBrainrotRow(yPos)
+    local row = Instance.new("Frame", settingsFrame)
+    row.Size             = UDim2.new(1, -24, 0, 42)
+    row.Position         = UDim2.new(0, 12, 0, yPos)
+    row.BackgroundColor3 = Color3.fromRGB(40, 18, 6)
+    row.BackgroundTransparency = 0.12
+    row.BorderSizePixel  = 0
+    row.ZIndex           = 21
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 12)
+    local rs = Instance.new("UIStroke", row)
+    rs.Color = C.cyan
+    rs.Thickness = 1.2
+    rs.Transparency = 0.45
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size               = UDim2.new(0.62, 0, 1, 0)
+    lbl.Position           = UDim2.new(0, 16, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text               = "⚡ Auto Brainrot"
+    lbl.TextColor3         = C.white
+    lbl.Font               = Enum.Font.GothamBold
+    lbl.TextSize           = 12
+    lbl.TextXAlignment     = Enum.TextXAlignment.Left
+    lbl.ZIndex             = 22
+
+    local toggleBtn = Instance.new("TextButton", row)
+    toggleBtn.Size             = UDim2.new(0, 64, 0, 28)
+    toggleBtn.Position         = UDim2.new(1, -76, 0.5, -14)
+    toggleBtn.BackgroundColor3 = cfg.autoBrainrot and C.green or Color3.fromRGB(70, 20, 12)
+    toggleBtn.BorderSizePixel  = 0
+    toggleBtn.AutoButtonColor  = false
+    toggleBtn.Text             = cfg.autoBrainrot and "ON" or "OFF"
+    toggleBtn.TextColor3       = cfg.autoBrainrot and Color3.fromRGB(20, 40, 15) or C.white
+    toggleBtn.Font             = Enum.Font.GothamBlack
+    toggleBtn.TextSize         = 11
+    toggleBtn.ZIndex           = 23
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(0, 8)
+
+    local tStr = Instance.new("UIStroke", toggleBtn)
+    tStr.Color = cfg.autoBrainrot and C.green or C.glow
+    tStr.Thickness = 1.2
+    tStr.Transparency = 0.3
+
+    toggleBtn.MouseButton1Click:Connect(function()
+        juicyPress(toggleBtn, 0.75)
+        cfg.autoBrainrot = not cfg.autoBrainrot
+        toggleBtn.Text = cfg.autoBrainrot and "ON" or "OFF"
+        toggleBtn.TextColor3 = cfg.autoBrainrot and Color3.fromRGB(20, 40, 15) or C.white
+        tw(toggleBtn, {
+            BackgroundColor3 = cfg.autoBrainrot and C.green or Color3.fromRGB(70, 20, 12)
+        }, 0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+        tw(tStr, {Color = cfg.autoBrainrot and C.green or C.glow}, 0.22)
+        saveConfig()
+    end)
+
+    autoBrainrotBtn = toggleBtn
+    return toggleBtn
+end
+
+-- Build rows — shuffled order so layout ≠ original friend file
+local Y = 50
+local GAP = 10
+
+-- Section: Keybinds first (different from original)
+local kbSectLbl = Instance.new("TextLabel", settingsFrame)
+kbSectLbl.Size               = UDim2.new(1, -24, 0, 16)
+kbSectLbl.Position           = UDim2.new(0, 14, 0, Y)
+kbSectLbl.BackgroundTransparency = 1
+kbSectLbl.Text               = "◆  BINDS"
+kbSectLbl.TextColor3         = C.cyan
+kbSectLbl.Font               = Enum.Font.GothamBold
+kbSectLbl.TextSize           = 10
+kbSectLbl.TextXAlignment     = Enum.TextXAlignment.Left
+kbSectLbl.ZIndex             = 21
+Y = Y + 18
+
+mkKeybindRow(Y, "PC Key",     "kb"); Y = Y + 40 + GAP
+mkKeybindRow(Y, "Gamepad",    "gp"); Y = Y + 40 + GAP
+
+-- Divider
+local div = Instance.new("Frame", settingsFrame)
+div.Size             = UDim2.new(1, -28, 0, 1)
+div.Position         = UDim2.new(0, 14, 0, Y)
+div.BackgroundColor3 = C.cyan
+div.BorderSizePixel  = 0
+div.BackgroundTransparency = 0.7
+div.ZIndex           = 21
+Y = Y + 12
+
+-- Section: Lag values
+local valSectLbl = Instance.new("TextLabel", settingsFrame)
+valSectLbl.Size               = UDim2.new(1, -24, 0, 16)
+valSectLbl.Position           = UDim2.new(0, 14, 0, Y)
+valSectLbl.BackgroundTransparency = 1
+valSectLbl.Text               = "◆  LAG VALUES"
+valSectLbl.TextColor3         = C.cyan
+valSectLbl.Font               = Enum.Font.GothamBold
+valSectLbl.TextSize           = 10
+valSectLbl.TextXAlignment     = Enum.TextXAlignment.Left
+valSectLbl.ZIndex             = 21
+Y = Y + 18
+
+local intervalBox = mkInputRow(Y, "Interval", function() return cfg.interval end, function(v)
+    cfg.interval = math.max(0.01, v)
+end)
+Y = Y + 40 + GAP
+
+local powerBox = mkInputRow(Y, "Strength", function() return cfg.power end, function(v)
+    cfg.power = math.max(1, v)
+    local matched = false
+    for name, val in pairs(PRESETS) do
+        if math.abs(cfg.power - val) < 1 then
+            currentPreset = name
+            matched = true
+            break
+        end
+    end
+    if not matched then currentPreset = nil end
+    updatePresetVisuals()
+    if currentPreset and SPEED_PRESETS[currentPreset] then
+        updateSpeedBillboard(SPEED_PRESETS[currentPreset])
+    end
+end)
+Y = Y + 40 + GAP
+
+-- Auto Brainrot near bottom (different placement)
+createBrainrotRow(Y)
+Y = Y + 42 + GAP + 4
+
+-- Reset
+local resetBtn = Instance.new("TextButton", settingsFrame)
+resetBtn.Size             = UDim2.new(1, -24, 0, 36)
+resetBtn.Position         = UDim2.new(0, 12, 0, Y)
+resetBtn.BackgroundColor3 = C.glow
+resetBtn.BorderSizePixel  = 0
+resetBtn.AutoButtonColor  = false
+resetBtn.Text             = "↺  FACTORY RESET"
+resetBtn.TextColor3       = C.white
+resetBtn.Font             = Enum.Font.GothamBlack
+resetBtn.TextSize         = 12
+resetBtn.ZIndex           = 21
+Instance.new("UICorner", resetBtn).CornerRadius = UDim.new(0, 12)
+applyGradient(resetBtn, C.purple1, C.accent, 125)
+local resetStroke = Instance.new("UIStroke", resetBtn)
+resetStroke.Color = C.purple3
+resetStroke.Thickness = 1.3
+resetStroke.Transparency = 0.35
+resetBtn.MouseEnter:Connect(function()
+    tw(resetBtn, {BackgroundColor3 = C.accent}, 0.12)
+    tw(resetStroke, {Transparency = 0.05}, 0.12)
+end)
+resetBtn.MouseLeave:Connect(function()
+    tw(resetBtn, {BackgroundColor3 = C.glow}, 0.12)
+    tw(resetStroke, {Transparency = 0.35}, 0.12)
+end)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- RESET CONFIRM DIALOG
+-- ══════════════════════════════════════════════════════════════════════
+local confirmBackdrop = Instance.new("Frame")
+confirmBackdrop.Name                   = "ConfirmBackdrop"
+confirmBackdrop.Size                   = UDim2.new(1,0,1,0)
+confirmBackdrop.BackgroundColor3       = Color3.fromRGB(0,0,0)
+confirmBackdrop.BackgroundTransparency = 0.45
+confirmBackdrop.BorderSizePixel        = 0
+confirmBackdrop.Visible                = false
+confirmBackdrop.ZIndex                 = 50
+confirmBackdrop.Parent                 = screen
+
+local confirmBox = Instance.new("Frame", confirmBackdrop)
+confirmBox.Size             = UDim2.new(0,210,0,120)
+confirmBox.Position         = UDim2.new(0.5,-105,0.5,-60)
+confirmBox.BackgroundColor3 = C.panel
+confirmBox.BackgroundTransparency = T.panel
+confirmBox.BorderSizePixel  = 0
+confirmBox.ZIndex           = 51
+Instance.new("UICorner", confirmBox).CornerRadius = UDim.new(0,10)
+applyGradient(confirmBox, C.panel, Color3.fromRGB(42, 16, 4), 160)
+
+local cStroke = Instance.new("UIStroke", confirmBox)
+cStroke.Color = C.purple1; cStroke.Thickness = 1.3; cStroke.Transparency = 0.3
+
+local confirmLbl = Instance.new("TextLabel", confirmBox)
+confirmLbl.Size               = UDim2.new(1,-16,0,58)
+confirmLbl.Position           = UDim2.new(0,8,0,8)
+confirmLbl.BackgroundTransparency = 1
+confirmLbl.Text               = "Reset all settings to defaults?"
+confirmLbl.TextWrapped        = true
+confirmLbl.TextColor3         = C.white
+confirmLbl.Font               = Enum.Font.GothamBold
+confirmLbl.TextSize           = 11
+confirmLbl.ZIndex             = 52
+
+local confirmYes = Instance.new("TextButton", confirmBox)
+confirmYes.Size             = UDim2.new(0,92,0,30)
+confirmYes.Position         = UDim2.new(0,8,1,-38)
+confirmYes.BackgroundColor3 = C.glow
+confirmYes.BorderSizePixel  = 0
+confirmYes.AutoButtonColor  = false
+confirmYes.Text             = "Confirm"
+confirmYes.TextColor3       = C.white
+confirmYes.Font             = Enum.Font.GothamBlack
+confirmYes.TextSize         = 11
+confirmYes.ZIndex           = 52
+Instance.new("UICorner", confirmYes).CornerRadius = UDim.new(0,7)
+applyGradient(confirmYes, C.glow, C.purple1, 135)
+
+local confirmNo = Instance.new("TextButton", confirmBox)
+confirmNo.Size             = UDim2.new(0,92,0,30)
+confirmNo.Position         = UDim2.new(1,-100,1,-38)
+confirmNo.BackgroundColor3 = C.card
+confirmNo.BorderSizePixel  = 0
+confirmNo.AutoButtonColor  = false
+confirmNo.Text             = "Cancel"
+confirmNo.TextColor3       = C.dim
+confirmNo.Font             = Enum.Font.GothamBold
+confirmNo.TextSize         = 11
+confirmNo.ZIndex           = 52
+Instance.new("UICorner", confirmNo).CornerRadius = UDim.new(0,7)
+
+confirmYes.MouseEnter:Connect(function() tw(confirmYes,{BackgroundColor3=C.purple1},0.1) end)
+confirmYes.MouseLeave:Connect(function() tw(confirmYes,{BackgroundColor3=C.glow},0.1) end)
+confirmNo.MouseEnter:Connect(function()  tw(confirmNo,{TextColor3=C.white},0.1) end)
+confirmNo.MouseLeave:Connect(function()  tw(confirmNo,{TextColor3=C.dim},0.1) end)
+
+local function hideConfirm() confirmBackdrop.Visible = false end
+
+confirmNo.MouseButton1Click:Connect(hideConfirm)
+
+confirmYes.MouseButton1Click:Connect(function()
+    cfg.power     = DEFAULT_CFG.power
+    cfg.interval  = DEFAULT_CFG.interval
+    cfg.keybindKb = DEFAULT_CFG.keybindKb
+    cfg.keybindGp = DEFAULT_CFG.keybindGp
+    cfg.autoBrainrot = DEFAULT_CFG.autoBrainrot
+    powerBox.Text    = tostring(cfg.power)
+    intervalBox.Text = tostring(cfg.interval)
+    updateKbLabels()
+    if autoBrainrotBtn then
+        autoBrainrotBtn.Text = cfg.autoBrainrot and "ON" or "OFF"
+        autoBrainrotBtn.TextColor3 = cfg.autoBrainrot and Color3.fromRGB(10, 25, 15) or C.white
+        tw(autoBrainrotBtn, {BackgroundColor3 = cfg.autoBrainrot and C.green or Color3.fromRGB(55, 15, 20)}, 0.15)
+    end
+    saveConfig()
+    hideConfirm()
+end)
+
+resetBtn.MouseButton1Click:Connect(function()
+    confirmLbl.Text = "Reset all settings to defaults?"
+    confirmBackdrop.Visible = true
+end)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- SETTINGS OPEN / CLOSE
+-- ══════════════════════════════════════════════════════════════════════
+local settingsOpen = false
+
+local function openSettings()
+    settingsOpen = true
+    settingsFrame.Visible = true
+    settingsFrame.Size = UDim2.new(0, SET_W * 0.7, 0, 0)
+    settingsFrame.BackgroundTransparency = 1
+
+    -- elastic expand + fade in
+    tw(settingsFrame, {
+        Size = UDim2.new(0, SET_W, 0, SET_H),
+        BackgroundTransparency = T.panel
+    }, 0.32, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+    tw(settingsEmojiBtn, {BackgroundColor3 = C.purple1}, 0.15)
+
+    powerBox.Text    = tostring(cfg.power)
+    intervalBox.Text = tostring(cfg.interval)
+    updateKbLabels()
+    if autoBrainrotBtn then
+        autoBrainrotBtn.Text = cfg.autoBrainrot and "ON" or "OFF"
+        autoBrainrotBtn.TextColor3 = cfg.autoBrainrot and Color3.fromRGB(20, 40, 15) or C.white
+        autoBrainrotBtn.BackgroundColor3 = cfg.autoBrainrot and C.green or Color3.fromRGB(70, 20, 12)
+    end
+end
+
+local function closeSettings()
+    settingsOpen = false
+    listeningFor = nil
+    updateKbLabels()
+
+    -- elastic collapse + fade out
+    tw(settingsFrame, {
+        Size = UDim2.new(0, SET_W * 0.75, 0, 0),
+        BackgroundTransparency = 1
+    }, 0.22, Enum.EasingStyle.Back, Enum.EasingDirection.In)
+    task.delay(0.23, function()
+        if not settingsOpen then
+            settingsFrame.Visible = false
+            settingsFrame.BackgroundTransparency = T.panel
+        end
+    end)
+    tw(settingsEmojiBtn, {BackgroundColor3 = Color3.fromRGB(40, 16, 4)}, 0.15)
+    hideConfirm()
+end
+
+settingsEmojiBtn.MouseButton1Click:Connect(function()
+    juicyPress(settingsEmojiBtn, 0.72)
+    if settingsOpen then closeSettings() else openSettings() end
+end)
+setCloseBtn.MouseButton1Click:Connect(function()
+    juicyPress(setCloseBtn, 0.75)
+    closeSettings()
+end)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- PING LAGGER LOGIC
+-- ══════════════════════════════════════════════════════════════════════
+
+local function findRemote()
+    local rrs = game:FindFirstChild("RobloxReplicatedStorage")
+    if not rrs then return nil end
+    local remote
+    for _, name in ipairs({"SetPlayerBlockList","UpdatePlayerBlockList","SetBlockList","UpdateBlockList"}) do
+        local r = rrs:FindFirstChild(name)
+        if r and r:IsA("RemoteEvent") then remote = r break end
+    end
+    if not remote then
+        for _, c in ipairs(rrs:GetChildren()) do
+            if c:IsA("RemoteEvent") and c.Name:find("Block") then remote = c break end
+        end
+    end
+    return remote
+end
+
+remote = findRemote()
+
+local function buildPayload(power)
+    local main = {}
+    local nested = {{}}
+    local current = nested[1]
+    for _ = 1, 186 do
+        local n = {}
+        table.insert(current, n)
+        current = n
+    end
+    local maxRep = math.min(math.floor(power / 188), 10000)
+    for _ = 1, maxRep do
+        table.insert(main, nested)
+    end
+    return main
+end
+
+local function runPingLoop()
+    local delay = cfg.interval
+    while active and remote do
+        local payload = buildPayload(cfg.power)
+        local ok = pcall(function() remote:FireServer(payload) end)
+        if not ok then
+            delay = math.min(delay * 1.5, 0.5)
+        else
+            delay = math.max(delay * 0.995, 0.05)
+        end
+        task.wait(delay)
+    end
+end
+
+local function flipLag(state, isManual)
+    active = state
+
+    if isManual then
+        if brainrotMode then
+            manualOverride = not state
+        else
+            manualOverride = false
+        end
+    end
+
+    if active then
+        if not remote then
+            remote = findRemote()
+            if not remote then
+                active = false
+                flipLag(false)
+                return
+            end
+        end
+        activateGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, C.purple2),
+            ColorSequenceKeypoint.new(1, C.cyan),
+        })
+        activateLbl.Text            = "●  ACTIVATED"
+        activateStroke.Color        = C.cyan
+        activateStroke.Transparency = 0
+        statusLbl.Text              = "ON"
+        statusLbl.TextColor3        = C.green
+        tw(statusPill, {BackgroundColor3 = Color3.fromRGB(8, 40, 22)}, 0.2)
+        if statusStroke then
+            tw(statusStroke, {Color = C.green, Transparency = 0.15}, 0.2)
+        end
+        mainStroke.Color            = C.green
+        mainStroke.Transparency     = 0.08
+        task.spawn(runPingLoop)
+    else
+        activateGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, C.purple1),
+            ColorSequenceKeypoint.new(1, C.accent),
+        })
+        activateLbl.Text            = "▶  ACTIVATE"
+        activateStroke.Color        = C.purple3
+        activateStroke.Transparency = 0.3
+        statusLbl.Text              = "OFF"
+        statusLbl.TextColor3        = C.red
+        tw(statusPill, {BackgroundColor3 = Color3.fromRGB(40, 16, 4)}, 0.2)
+        if statusStroke then
+            tw(statusStroke, {Color = C.red, Transparency = 0.4}, 0.2)
+        end
+        mainStroke.Color            = C.purple2
+        mainStroke.Transparency     = 0.25
+    end
+end
+
+-- Button click: always works, tracked as manual + juicy press
+activateBtn.MouseButton1Click:Connect(function()
+    juicyPress(activateBtn, 0.88)
+    flipLag(not active, true)
+end)
+activateBtn.MouseEnter:Connect(function()
+    if not active then tw(activateBtn, {BackgroundColor3 = Color3.fromRGB(90, 30, 150)}, 0.1) end
+end)
+activateBtn.MouseLeave:Connect(function()
+    if not active then tw(activateBtn, {BackgroundColor3 = C.card}, 0.1) end
+end)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- AUTO BRAINROT DETECTION
+-- ══════════════════════════════════════════════════════════════════════
+RunService.Heartbeat:Connect(function()
+    if not cfg.autoBrainrot then
+        -- If auto is off, but brainrotMode is still true from before, we need to reset
+        if brainrotMode then
+            brainrotMode = false
+            lastBrainrotState = false
+        end
+        return
+    end
+
+    local char = plr.Character
+    if not char then return end
+    local hum = char:FindFirstChild("Humanoid")
+    if not hum then return end
+
+    local hasBrainrot = hum.WalkSpeed < 25
+
+    if hasBrainrot and not lastBrainrotState then
+        -- Brainrot acquired
+        brainrotMode = true
+        lastBrainrotState = true
+        manualOverride = false -- fresh pickup clears any prior override
+        flipLag(true)  -- activate lagger
+    elseif not hasBrainrot and lastBrainrotState then
+        -- Brainrot lost
+        brainrotMode = false
+        lastBrainrotState = false
+        manualOverride = false
+        flipLag(false) -- deactivate lagger
+    end
+end)
+
+-- ══════════════════════════════════════════════════════════════════════
+-- INPUT HANDLER
+-- ══════════════════════════════════════════════════════════════════════
+UserInputService.InputBegan:Connect(function(input, processed)
+    local kc  = input.KeyCode
+    if kc == Enum.KeyCode.Unknown then return end
+
+    local isGp = isGamepad(kc)
+    local isKb = input.UserInputType == Enum.UserInputType.Keyboard
+
+    if listeningFor then
+        if kc == Enum.KeyCode.Escape then
+            listeningFor = nil
+            updateKbLabels()
+            return
+        end
+        if listeningFor == "kb" and isKb and not BLACKLISTED[kc] then
+            cfg.keybindKb = kc.Name
+            listeningFor  = nil
+            updateKbLabels()
+            saveConfig()
+            return
+        end
+        if listeningFor == "gp" and isGp then
+            cfg.keybindGp = kc.Name
+            listeningFor  = nil
+            updateKbLabels()
+            saveConfig()
+            return
+        end
+        return
+    end
+
+    if processed then return end
+
+    if kc == Enum.KeyCode.LeftControl then
+        mainFrame.Visible = not mainFrame.Visible
+        if not mainFrame.Visible then closeSettings() end
+        return
+    end
+
+    -- Manual keybind always works, even during brainrot mode
+    local kbEnum = resolveKb(cfg.keybindKb)
+    local gpEnum = resolveKb(cfg.keybindGp)
+
+    if (kbEnum and kc == kbEnum and isKb)
+    or (gpEnum and kc == gpEnum and isGp) then
+        flipLag(not active, true)
+    end
+end)
+
+updateKbLabels()
